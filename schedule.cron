@@ -1,0 +1,14 @@
+# 定时调度文件：由 ./cli.sh worker schedule start 读取，每个环境只运行一个调度进程。
+# 不同环境可在 env 文件中用 SCHEDULE_FILE 选择 schedule.<名称>.cron。
+#
+# 格式：分 时 日 月 周  命令 [参数...]
+# - 前 5 段与系统 crontab 相同，也可用 @hourly、@daily、@weekly、@monthly。
+# - 时间按 APP_TIMEZONE 解释；有夏令时的时区避免把任务排在凌晨 1～3 点。
+# - 命令即 ./cli.sh 之后的部分；不经过 shell，不支持重定向、管道、变量及 CRON_TZ。
+# - --env-file、--request-id、--trigger 由调度进程自动传入；重叠与超时策略在命令声明中设置。
+# - 只能调度声明了 record_runs=True 的命令；运行记录用 ./cli.sh schedule:runs 查看。
+# - 修改后可先运行 ./cli.sh schedule:check 校验。
+# - 启动时晚于整分钟的当前分钟不执行，停机期间错过的时间不补跑。
+#
+# 示例：每天 03:00 运行（命令须先存在，可用 ./cli.sh make:command demo:sync --record-runs 生成）。
+# 0  3  *  *  *   demo:sync

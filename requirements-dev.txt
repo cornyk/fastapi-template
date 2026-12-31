@@ -1,0 +1,21 @@
+# 开发环境包含全部运行依赖；生产部署只安装 requirements.txt。
+-r requirements.txt
+
+# 代码格式化、静态检查及 make_model / make_dao 的生成结果格式化。
+ruff==0.17.3
+# api.py dev 的文件监听与热重载。
+watchfiles==1.3.0
+# Python 包构建工具及其传递依赖。
+build==1.6.1
+packaging==26.3
+pyproject_hooks==1.3.3
+
+# 全源码类型检查及其传递依赖；Gunicorn、croniter、PyMySQL（MySQL 驱动错误分类）使用配套类型声明。
+mypy==2.3.1
+types-gunicorn==26.2.0.20261008
+types-croniter==6.2.4.20261122
+types-PyMySQL==1.2.4.20261204
+ast-serialize==0.13.1
+librt==0.16.0
+mypy_extensions==1.2.0
+pathspec==1.1.1

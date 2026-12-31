@@ -1,0 +1,12 @@
+# Only production sources and the published API contract enter the build context.
+**
+!requirements.txt
+!api.py
+!api.sh
+!cli.py
+!cli.sh
+!docker-entrypoint.sh
+!schedule*.cron
+!foundation/**/*.py
+!src/**/*.py
+!contracts/openapi/openapi.json

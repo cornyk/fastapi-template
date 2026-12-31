@@ -1,0 +1,4 @@
+# 调度用例的调度文件；命令定义在 tests/fixtures/scheduled_commands。
+*  *  *  *  *   demo:sync
+*  *  *  *  *   demo:report
+0  3  *  *  1   demo:clean

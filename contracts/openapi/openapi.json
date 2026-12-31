@@ -1,0 +1,355 @@
+{
+  "components": {
+    "schemas": {
+      "ErrorResponse": {
+        "additionalProperties": false,
+        "description": "失败时返回负数错误码和对象类型的 data；请求关联标识仅通过响应头返回。",
+        "properties": {
+          "code": {
+            "description": "调用方指定的负整数错误码。",
+            "exclusiveMaximum": 0.0,
+            "title": "错误码",
+            "type": "integer"
+          },
+          "data": {
+            "additionalProperties": true,
+            "description": "明确允许公开的错误数据，无数据时返回空对象。",
+            "title": "数据",
+            "type": "object"
+          },
+          "message": {
+            "description": "可公开的英文错误消息，不得包含内部异常详情或凭据。",
+            "minLength": 1,
+            "title": "消息",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ],
+        "title": "错误响应",
+        "type": "object"
+      },
+      "HealthData": {
+        "properties": {
+          "status": {
+            "const": "ok",
+            "description": "The process responds; external dependencies are not checked.",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "Liveness data",
+        "type": "object"
+      },
+      "ReadinessData": {
+        "properties": {
+          "services": {
+            "additionalProperties": {
+              "enum": [
+                "ok",
+                "unavailable"
+              ],
+              "type": "string"
+            },
+            "description": "Probe result by logical service name; named connections use service:name. No addresses or credentials.",
+            "examples": [
+              {
+                "postgresql": "ok",
+                "redis": "ok"
+              }
+            ],
+            "title": "Dependencies",
+            "type": "object"
+          },
+          "status": {
+            "description": "ok when every required dependency is available, otherwise unavailable.",
+            "enum": [
+              "ok",
+              "unavailable"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "services"
+        ],
+        "title": "Readiness data",
+        "type": "object"
+      },
+      "ReadinessErrorResponse": {
+        "additionalProperties": false,
+        "description": "Error response when a dependency is unavailable; data holds the read-only probe results.",
+        "properties": {
+          "code": {
+            "description": "调用方指定的负整数错误码。",
+            "exclusiveMaximum": 0.0,
+            "title": "错误码",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ReadinessData",
+            "description": "Read-only probe results.",
+            "title": "数据"
+          },
+          "message": {
+            "description": "可公开的英文错误消息，不得包含内部异常详情或凭据。",
+            "minLength": 1,
+            "title": "消息",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ],
+        "title": "Readiness failure response",
+        "type": "object"
+      },
+      "SuccessResponse_HealthData_": {
+        "additionalProperties": false,
+        "description": "成功时返回 code、message 和对象类型的 data。",
+        "properties": {
+          "code": {
+            "const": 0,
+            "default": 0,
+            "description": "0 表示成功。",
+            "title": "业务码",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/HealthData",
+            "description": "对象类型的数据；列表放在 items 字段中，无数据时返回空对象。",
+            "title": "数据"
+          },
+          "message": {
+            "default": "success",
+            "description": "调用方指定的英文成功消息，默认为 success。",
+            "minLength": 1,
+            "title": "消息",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ],
+        "title": "成功响应",
+        "type": "object"
+      },
+      "SuccessResponse_ReadinessData_": {
+        "additionalProperties": false,
+        "description": "成功时返回 code、message 和对象类型的 data。",
+        "properties": {
+          "code": {
+            "const": 0,
+            "default": 0,
+            "description": "0 表示成功。",
+            "title": "业务码",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/ReadinessData",
+            "description": "对象类型的数据；列表放在 items 字段中，无数据时返回空对象。",
+            "title": "数据"
+          },
+          "message": {
+            "default": "success",
+            "description": "调用方指定的英文成功消息，默认为 success。",
+            "minLength": 1,
+            "title": "消息",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "data"
+        ],
+        "title": "成功响应",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "后端接口文档",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/health/live": {
+      "get": {
+        "description": "Public. Checks only that the process responds; no database, cache, search or queue is contacted. The X-Request-ID response header carries the correlation ID.",
+        "operationId": "health_live",
+        "parameters": [
+          {
+            "description": "可选的请求关联标识，由 1 至 64 个 ASCII 字母、数字、下划线或连字符组成。未提供或格式无效时由服务端生成新标识，不因此拒绝请求。",
+            "example": "health-probe-001",
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse_HealthData_"
+                }
+              }
+            },
+            "description": "The process responds.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "用于关联 access、SQL 和错误日志的请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "用于关联 access、SQL 和错误日志的请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Liveness probe",
+        "tags": [
+          "健康检查"
+        ],
+        "x-badges": [
+          {
+            "color": "#16a34a",
+            "name": "无需登录"
+          }
+        ]
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "description": "Public. Read-only checks of the dependencies this entry actually opened, including named connections. Returns HTTP 503 without connection details when one is unavailable.",
+        "operationId": "health_ready",
+        "parameters": [
+          {
+            "description": "可选的请求关联标识，由 1 至 64 个 ASCII 字母、数字、下划线或连字符组成。未提供或格式无效时由服务端生成新标识，不因此拒绝请求。",
+            "example": "health-probe-001",
+            "in": "header",
+            "name": "X-Request-ID",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SuccessResponse_ReadinessData_"
+                }
+              }
+            },
+            "description": "Every required dependency is available.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "用于关联 access、SQL 和错误日志的请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "用于关联 access、SQL 和错误日志的请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadinessErrorResponse"
+                }
+              }
+            },
+            "description": "At least one required dependency is unavailable; the error code comes from the host's response policy.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "用于关联 access、SQL 和错误日志的请求标识。",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Readiness probe",
+        "tags": [
+          "健康检查"
+        ],
+        "x-badges": [
+          {
+            "color": "#16a34a",
+            "name": "无需登录"
+          }
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "健康检查"
+    }
+  ],
+  "x-tagGroups": [
+    {
+      "name": "系统",
+      "tags": [
+        "健康检查"
+      ]
+    }
+  ]
+}

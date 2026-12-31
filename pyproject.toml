@@ -1,0 +1,39 @@
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+src = ["."]
+
+[tool.ruff.lint]
+extend-select = ["I", "B", "PLC0415"]
+# Module-level logging calls are a supported application logging entry point.
+ignore = ["LOG015"]
+
+# These calls return immutable dependency metadata, never live shared resources.
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "foundation.services.database.provider.get_db",
+    "foundation.services.redis.provider.get_redis",
+    "foundation.services.meilisearch.provider.get_meilisearch",
+    "foundation.services.queue.provider.get_queue",
+    "foundation.services.s3.provider.get_s3",
+    "foundation.services.s3.provider.get_optional_s3",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["foundation", "src", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.11"
+files = ["foundation", "src", "api.py", "cli.py"]
+check_untyped_defs = true
+no_implicit_optional = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+enable_error_code = ["ignore-without-code"]
