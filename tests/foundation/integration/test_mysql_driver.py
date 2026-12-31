@@ -1,10 +1,9 @@
-"""Opt-in MySQL driver checks against a disposable MySQL container.
+"""MySQL driver checks in a temporary database on the configured server.
 
 Covers sessions and transactions through the shared Database adapter, the
 readiness probe, and the safe reasons for rejected credentials.
 """
 
-import os
 import unittest
 
 from sqlalchemy import text
@@ -12,21 +11,16 @@ from sqlalchemy import text
 from foundation.core.config.settings import Settings
 from foundation.core.resources.runtime import open_runtime
 from foundation.services.database.provider import DATABASE
-from tests.foundation.support import start_disposable_mysql
+from tests.foundation.support import requires, temporary_database
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_MYSQL_INTEGRATION") == "1",
-    "Set RUN_MYSQL_INTEGRATION=1 to launch disposable MySQL",
-)
+@requires("mysql")
 class MySqlDriverIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.server = await start_disposable_mysql(self)
+        self.values = await temporary_database(self, "mysql")
 
     def settings(self, **overrides):
-        return Settings.from_mapping(
-            self.server.env() | overrides, providers=(DATABASE,)
-        )
+        return Settings.from_mapping(self.values | overrides, providers=(DATABASE,))
 
     async def test_sessions_commit_roll_back_and_probe(self):
         async with open_runtime(self.settings()) as runtime:

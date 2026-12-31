@@ -1,9 +1,7 @@
-"""Opt-in native async queue checks using a disposable Beanstalkd container."""
+"""Native async queue checks in temporary tubes on the configured Beanstalkd."""
 
 import asyncio
-import os
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,32 +15,21 @@ from foundation.services.queue.worker import QueueWorker
 from tests.foundation.queue_fakes import process_with_policy
 from tests.foundation.support import (
     FixtureHandler,
+    requires,
     settings,
-    start_disposable_beanstalkd,
+    temporary_tube,
 )
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_QUEUE_INTEGRATION") == "1",
-    "Set RUN_QUEUE_INTEGRATION=1 to launch disposable Beanstalkd",
-)
+@requires("beanstalkd")
 class QueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        port = await start_disposable_beanstalkd(self)
         self.config = settings(
-            BEANSTALKD_DEFAULT_PORT=str(port),
-            BEANSTALKD_DEFAULT_TUBE="async-contract",
+            **temporary_tube(self),
             BEANSTALKD_RESERVE_TIMEOUT_SECONDS="1",
             BEANSTALKD_TTR_SECONDS="3",
         )
         self.queue = BeanstalkQueue(self.config.profile(BEANSTALKD))
-        async with asyncio.timeout(5):
-            while True:
-                try:
-                    self.assertTrue(await self.queue.ping())
-                    break
-                except OSError:
-                    await asyncio.sleep(0.02)
 
     async def test_binary_round_trip_release_attempts_bury_and_delete(self):
         body = TaskMessage(
@@ -148,8 +135,8 @@ class QueueIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.queue.connection() as client:
             self.assertIsNone(await self.queue.reserve(client))
 
-    async def test_default_and_named_tubes_are_isolated(self):
-        other = BeanstalkQueue(replace(self.config.profile(BEANSTALKD), tube="default"))
+    async def test_tubes_are_isolated(self):
+        other = BeanstalkQueue(settings(**temporary_tube(self)).profile(BEANSTALKD))
         await other.publish(name="other", payload={})
         async with self.queue.connection() as client:
             self.assertIsNone(await self.queue.reserve(client))

@@ -1,14 +1,15 @@
-"""make:model 读取一次性 MySQL 的表结构生成模型（RUN_MYSQL_INTEGRATION 启用）。"""
+"""make:model 读取临时 MySQL 库的表结构生成模型。"""
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
 
-import aiomysql
+from sqlalchemy import text
 
+from foundation.core.config.settings import Settings
+from foundation.services.database.provider import DATABASE
 from src.commands.make_model_command import GenerationError, generate_model
-from tests.foundation.support import start_disposable_mysql
+from tests.foundation.support import requires, temporary_database, write_env
 from tests.unit.test_codegen import load_generated
 
 MYSQL_SCHEMA = (
@@ -30,34 +31,22 @@ MYSQL_SCHEMA = (
 )
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_MYSQL_INTEGRATION") == "1",
-    "Set RUN_MYSQL_INTEGRATION=1 to launch disposable MySQL",
-)
+@requires("mysql")
 class MySqlModelGenerationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.server = await start_disposable_mysql(self)
-        connection = await aiomysql.connect(
-            host="127.0.0.1",
-            port=self.server.port,
-            user=self.server.username,
-            password=self.server.password,
-            db=self.server.database,
-        )
+        values = await temporary_database(self, "mysql", name="LEGACY")
+        settings = Settings.from_mapping(values, providers=(DATABASE,))
+        database = DATABASE.create(settings.profile(DATABASE, "legacy"))
         try:
-            async with connection.cursor() as cursor:
+            async with database.session() as session, session.begin():
                 for statement in MYSQL_SCHEMA:
-                    await cursor.execute(statement)
+                    await session.exec(text(statement))
         finally:
-            connection.close()
+            await database.close()
+        self.password = values.get("DATABASE_LEGACY_PASSWORD")
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = folder / "mysql.env"
-        self.env.write_text(
-            "".join(
-                f"{key}={value}\n" for key, value in self.server.env("LEGACY").items()
-            ),
-            encoding="utf-8",
-        )
+        write_env(self.env, values)
         self.output = folder / "models"
 
     async def generate(self, class_name):
@@ -76,7 +65,8 @@ class MySqlModelGenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             'Index("uq_widgets_team_name", "team_id", "name", unique=True)', source
         )
-        self.assertNotIn(self.server.password, source)
+        if self.password:
+            self.assertNotIn(self.password, source)
         model = load_generated(source, "WidgetModel")
         row = model(id=1, team_id=2, created_at=10, updated_at=10)
         # 时间字段与 PostgreSQL 同语义：BIGINT 整数秒，deleted_at 默认 0。

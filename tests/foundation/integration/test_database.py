@@ -1,58 +1,48 @@
-"""Async SQLModel transaction contract against an explicitly disposable PostgreSQL DB."""
+"""Async SQLModel transaction contract in a temporary PostgreSQL database."""
 
 import asyncio
-import os
 import unittest
-from dataclasses import replace
 from unittest.mock import patch
 
 from sqlalchemy import inspect, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from foundation.core.config.settings import Settings
 from foundation.services.database.client import Database
 from foundation.services.database.drivers import PostgresDriver
 from foundation.services.database.provider import DATABASE
-from tests.foundation.support import settings
+from tests.foundation.support import requires, temporary_database
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_DB_INTEGRATION") == "1",
-    "Dedicated PostgreSQL environment not enabled",
-)
+@requires("postgresql")
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        url = make_url(os.environ["DB_INTEGRATION_DATABASE_URL"])
-        if not url.database or not url.database.startswith("test_integration_"):
-            raise RuntimeError(
-                "Refusing a database without the test_integration_ prefix"
-            )
-        engine = create_async_engine(url, pool_size=1, max_overflow=0)
-        self.addAsyncCleanup(engine.dispose)
-        async with engine.connect() as connection:
-            before = await connection.run_sync(
-                lambda conn: inspect(conn).get_table_names()
-            )
-        self.engine = engine
-        self.database = Database(
-            settings().profile(DATABASE), PostgresDriver(), engine=engine
+        values = await temporary_database(self, "postgresql")
+        values |= {"DATABASE_POOL_SIZE": "1", "DATABASE_MAX_OVERFLOW": "0"}
+        self.config = Settings.from_mapping(values, providers=(DATABASE,)).profile(
+            DATABASE
         )
+        driver = PostgresDriver()
+        engine = create_async_engine(
+            driver.url(self.config),
+            pool_size=1,
+            max_overflow=0,
+            connect_args=driver.connect_args(self.config),
+        )
+        self.addAsyncCleanup(engine.dispose)
+        self.engine = engine
+        self.database = Database(self.config, driver, engine=engine)
         async with engine.connect() as connection:
-            after = await connection.run_sync(
+            tables = await connection.run_sync(
                 lambda conn: inspect(conn).get_table_names()
             )
-        self.assertEqual(before, after)
+        self.assertEqual(tables, [])
         async with engine.begin() as connection:
             await connection.execute(
                 text("CREATE TABLE runtime_contract_checks (id INTEGER PRIMARY KEY)")
             )
-        self.addAsyncCleanup(self.drop_checks)
-
-    async def drop_checks(self):
-        async with self.engine.begin() as connection:
-            await connection.execute(text("DROP TABLE runtime_contract_checks"))
 
     async def rows(self):
         async with self.database.session() as session:
@@ -107,14 +97,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                     await task
 
     async def test_connection_closed_by_the_server_while_idle_is_replaced(self):
-        url = make_url(os.environ["DB_INTEGRATION_DATABASE_URL"])
-        driver, config = PostgresDriver(), settings().profile(DATABASE)
-        with (
-            patch.object(driver, "url", return_value=url),
-            patch("foundation.services.database.client._CHECK_AFTER_IDLE_SECONDS", 0.0),
+        with patch(
+            "foundation.services.database.client._CHECK_AFTER_IDLE_SECONDS", 0.0
         ):
             # The engine is created with the driver's real connect arguments.
-            database = Database(replace(config, pool_size=1, max_overflow=0), driver)
+            database = Database(self.config, PostgresDriver())
             self.addAsyncCleanup(database.close)
 
             async def backend():
@@ -133,10 +120,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(logs.records[0].getMessage(), "[CONNECTION ERROR]")
 
     async def test_connection_closed_right_after_use_fails_once(self):
-        url = make_url(os.environ["DB_INTEGRATION_DATABASE_URL"])
-        driver, config = PostgresDriver(), settings().profile(DATABASE)
-        with patch.object(driver, "url", return_value=url):
-            database = Database(replace(config, pool_size=1, max_overflow=0), driver)
+        database = Database(self.config, PostgresDriver())
         self.addAsyncCleanup(database.close)
         async with database.session() as session:
             result = await session.exec(text("SELECT pg_backend_pid()"))

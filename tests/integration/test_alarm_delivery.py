@@ -1,8 +1,6 @@
-"""Opt-in alarm delivery through a disposable broker and mocked Feishu HTTP."""
+"""Alarm delivery through temporary tubes and mocked Feishu HTTP."""
 
-import asyncio
 import json
-import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -21,45 +19,40 @@ from src.bootstrap.settings import (
 )
 from src.utils.alarm_util import AlarmUtil
 from src.workers.alarm_worker import AlarmWorker
-from tests.support import start_disposable_beanstalkd
+from tests.foundation.support import requires, temporary_tube
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_QUEUE_INTEGRATION") == "1",
-    "Set RUN_QUEUE_INTEGRATION=1 to launch disposable Beanstalkd",
-)
+@requires("beanstalkd")
 class AlarmDeliveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        port = await start_disposable_beanstalkd(self)
-        # Only the disposable queue is configured; no environment file is read.
         self.config = project_settings_from_mapping(
             {
                 "APP_ENV": "test",
-                "BEANSTALKD_DEFAULT_HOST": "127.0.0.1",
-                "BEANSTALKD_DEFAULT_PORT": str(port),
+                **temporary_tube(self),
+                **temporary_tube(self, name="ALARM"),
                 "BEANSTALKD_RESERVE_TIMEOUT_SECONDS": "1",
                 "BEANSTALKD_TTR_SECONDS": "3",
-                "BEANSTALKD_ALARM_HOST": "127.0.0.1",
-                "BEANSTALKD_ALARM_PORT": str(port),
-                "BEANSTALKD_ALARM_TUBE": "alarm-integration",
                 "FEISHU_ALARM_BUSINESS_WEBHOOK_URL": (
-                    "https://open.feishu.cn/open-apis/bot/v2/hook/disposable-business-fixture"
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/business-fixture"
                 ),
                 "FEISHU_ALARM_DEVELOPER_WEBHOOK_URL": (
-                    "https://open.feishu.cn/open-apis/bot/v2/hook/disposable-test-fixture"
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/test-fixture"
                 ),
             }
         )
         self.default_queue = BeanstalkQueue(self.config.profile(BEANSTALKD))
         # 告警生产者与 Worker 都按连接名读取同一配置；Tube 不来自代码常量。
         self.alarm_queue = BeanstalkQueue(self.config.profile(BEANSTALKD, "alarm"))
-        async with asyncio.timeout(5):
-            while True:
-                try:
-                    self.assertTrue(await self.alarm_queue.ping())
-                    break
-                except OSError:
-                    await asyncio.sleep(0.02)
+        # 保持连接，Tube 及其统计在消费者断开后仍然存在。
+        self.monitor = await self.enterAsyncContext(self.alarm_queue.connection())
+
+    async def assert_alarm_deleted(self):
+        """告警只入队一次并已删除，没有重试、buried 或剩余任务。"""
+        tube = self.config.profile(BEANSTALKD, "alarm").tube
+        stats = await self.monitor._stats(f"stats-tube {tube}".encode())
+        self.assertEqual((stats["total-jobs"], stats["cmd-delete"]), ("1", "1"))
+        for state in ("ready", "reserved", "delayed", "buried"):
+            self.assertEqual(stats[f"current-jobs-{state}"], "0", state)
 
     async def publish_error(self):
         alarms = AlarmUtil.from_settings(self.config, app_mode="web")
@@ -67,7 +60,7 @@ class AlarmDeliveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         token = request_id.set("alarm-integration-request")
         try:
             try:
-                raise OSError("disposable storage failure")
+                raise OSError("fixture storage failure")
             except OSError as error:
                 with self.assertLogs("app", level="ERROR") as logs:
                     await handler.handle_report_async(error, boundary="http")
@@ -124,14 +117,9 @@ class AlarmDeliveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("**渠道：**", text)
         self.assertIn("**运行模式：** web", text)
         self.assertIn("**追踪 ID：** alarm-integration-request", text)
-        self.assertIn("OSError: disposable storage failure", text)
+        self.assertIn("OSError: fixture storage failure", text)
         self.assertIn("Traceback", text)
-        async with self.alarm_queue.connection() as client:
-            self.assertIsNone(await self.alarm_queue.reserve(client))
-            stats = await client.stats()
-            self.assertEqual(stats["cmd-delete"], "1")
-            self.assertEqual(stats["current-jobs-buried"], "0")
-            self.assertEqual(stats["current-jobs-ready"], "1")
+        await self.assert_alarm_deleted()
         async with self.default_queue.connection() as client:
             reserved = await self.default_queue.reserve(client)
             self.assertIsNotNone(reserved)
@@ -159,14 +147,7 @@ class AlarmDeliveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(failures), 1)
         self.assertIsNotNone(failures[0].exc_info)
         self.assertEqual(len(deliveries), 1)
-        async with self.alarm_queue.connection() as client:
-            stats = await client.stats()
-            self.assertEqual(stats["cmd-release"], "0")
-            self.assertEqual(stats["cmd-bury"], "0")
-            self.assertEqual(stats["cmd-delete"], "1")
-            self.assertEqual(stats["current-jobs-ready"], "0")
-            self.assertEqual(stats["current-jobs-buried"], "0")
-            self.assertIsNone(await self.alarm_queue.reserve(client))
+        await self.assert_alarm_deleted()
 
     async def test_manual_alarm_uses_same_consumer_and_is_acknowledged(self):
         result = await AlarmUtil.from_settings(self.config, app_mode="cli").send(
@@ -189,7 +170,4 @@ class AlarmDeliveryIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("**运行模式：** cli", text)
         self.assertIn("ERROR", card["header"]["title"]["content"])
         self.assertNotIn("Traceback", text)
-        async with self.alarm_queue.connection() as broker:
-            stats = await broker.stats()
-            self.assertEqual(stats["cmd-delete"], "1")
-            self.assertEqual(stats["current-jobs-ready"], "0")
+        await self.assert_alarm_deleted()

@@ -101,5 +101,5 @@ src/
 ## 9. 测试
 
 - 使用标准库 `unittest`。`tests/unit`、`tests/integration` 测项目代码；`tests/foundation` 测框架层，不得依赖 `src`。
-- 新业务逻辑要有单测，修复缺陷要有回归测试。单测不连接真实服务；集成测试只使用 `check:integration` 创建的一次性容器。
+- 新业务逻辑要有单测，修复缺陷要有回归测试。单测不连接真实服务；集成测试只连接 `.env.test` 中填写的服务，未填写时跳过；只读写自己创建的临时库、Tube 和 Redis 键并在结束时清理，不清空或修改已有数据。
 - 合并前 `./cli.sh check:quality --scope all` 须通过。

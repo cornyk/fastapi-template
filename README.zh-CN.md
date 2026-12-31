@@ -57,7 +57,7 @@ cp .env.example .env
 
 以 `notes` 表为例，表须有 `id` 主键和 `created_at`、`updated_at`、`deleted_at` 三个 BIGINT 字段：
 
-1. 在 `docs/sql/` 编写建表 SQL 并人工执行，把文件名加入 `src/bootstrap/commands.py` 的 `SQL_FILES`。
+1. 在 `docs/sql/` 编写建表 SQL 并人工执行，把文件名加入 `tests/support.py` 的 `SQL_FILES`，供集成测试在空库执行。
 2. 生成数据层：`./cli.sh make:model NoteModel`、`./cli.sh make:dao NoteDAO`。
 3. 生成 Service：`./cli.sh make:service NoteService --dao NoteDAO`。
 4. 编写 `src/schemas/note_schema.py` 与 `src/controllers/note_controller.py`，在 Controller 中设置 `prefix`，如 `/api/note`。Controller 会被自动发现，无需注册。
@@ -76,10 +76,14 @@ cp .env.example .env
 
 ```bash
 ./cli.sh check:quality --scope all         # 格式、Lint、类型、单测、接口契约
-./cli.sh check:integration --scope all     # 用一次性容器跑集成测试，需要 Docker
+./cli.sh check:integration --scope all     # 用 .env.test 中的服务跑集成测试
 ```
 
-`--scope` 可选 `app`（默认，项目代码）、`foundation`、`all`。集成测试需先准备本机镜像 `mysql:8.4.13` 和 `beanstalkd:1.13-r1`。Beanstalkd 没有官方镜像，需自备并使用该标签，镜像的 `PATH` 中有 `beanstalkd` 可执行文件即可。
+`--scope` 可选 `app`（默认，项目代码）、`foundation`、`all`。集成测试直接在本机运行，不启动任何服务。把要测试的服务写进 `.env.test`，格式同 `.env`，有哪个填哪个；缺少服务的用例会跳过，不会改用 `.env`。
+
+- 数据库：填写 `DRIVER=postgresql` 或 `DRIVER=mysql` 的连接，也可各填一个；账号需有建库权限。
+- Redis、Beanstalkd：填写 `DEFAULT` 连接。
+- 测试只使用名为 `test_integration_<随机>` 的临时库、Tube 和 Redis 键，结束后删除；中途强行终止可能留下少量残留。不要填写生产环境。
 
 ## 用作新项目
 

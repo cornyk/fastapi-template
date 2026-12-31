@@ -1,37 +1,20 @@
-"""Opt-in, read-only checks against operator-configured services; no schema or data writes."""
+"""只读检查 .env.test 中填写的每个连接；不写入结构或数据。"""
 
-import os
 import unittest
 
-from foundation.core.config.settings import load_settings
-from foundation.core.resources.runtime import open_runtime
-from src.bootstrap.settings import DEFAULT_ENV_FILE, SERVICE_PROVIDERS
+from foundation.core.config.settings import Settings
+from foundation.core.resources.runtime import probe
+from src.bootstrap.settings import SERVICE_PROVIDERS
+from tests.foundation.support import service_values
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_SERVICE_TESTS") == "1",
-    "Set RUN_SERVICE_TESTS=1 to check configured real services",
-)
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_all_four_services_are_reachable(self):
-
-        config = load_settings(
-            os.environ.get("SERVICE_ENV_FILE", str(DEFAULT_ENV_FILE)),
-            providers=SERVICE_PROVIDERS,
-        )
-        async with open_runtime(
-            config, required=[(provider, "default") for provider in SERVICE_PROVIDERS]
-        ) as runtime:
-            result = await runtime.health()
-        self.assertEqual(
-            result,
-            {
-                "postgresql": "ok",
-                "redis": "ok",
-                "meilisearch": "ok",
-                "beanstalkd": "ok",
-            },
-        )
+    async def test_every_configured_service_is_reachable(self):
+        settings = Settings.from_mapping(service_values(), providers=SERVICE_PROVIDERS)
+        if not any(settings.profiles(provider) for provider in SERVICE_PROVIDERS):
+            self.skipTest("No service configured in .env.test")
+        report = await probe(settings)
+        self.assertEqual({label: "ok" for label in report}, report)
 
 
 if __name__ == "__main__":

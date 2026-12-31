@@ -1,7 +1,6 @@
 """测试辅助配置；所有地址与凭据均为虚构值，不用于真实连接。"""
 
 import logging
-import os
 import tempfile
 import unittest
 from collections.abc import Iterable
@@ -16,17 +15,17 @@ from fastapi import APIRouter, FastAPI
 from foundation.core.config.settings import Settings
 from foundation.core.logging.writer import shutdown_logging
 from foundation.entry.cli.application import run_cli
-from foundation.entry.cli.builtin.integration import DATABASE_URL_ENV
 from foundation.http.application import create_http_app
+from foundation.services.database.client import Database
+from foundation.services.database.provider import DATABASE
 from src.bootstrap import settings as project_settings
 from src.bootstrap.settings import configure_project, project_settings_from_mapping
-from tests.foundation.support import (  # noqa: F401 - 业务集成测试共用的一次性服务夹具。
-    INTEGRATION_SOCKET_PREFIX,
-    integration_redis_socket,
-    start_disposable_beanstalkd,
-)
+from tests.foundation.support import temporary_database
 
 BACKEND = Path(__file__).resolve().parents[1]
+SQL_DIR = BACKEND / "docs" / "sql"
+# 集成测试在空库按顺序执行的 SQL；新增业务版本文件时放在 framework.sql 之前。
+SQL_FILES = ("framework.sql",)
 BASE_ENV = {
     "DATABASE_DEFAULT_DRIVER": "postgresql",
     "DATABASE_DEFAULT_HOST": "127.0.0.1",
@@ -211,20 +210,19 @@ def patched_host(**changes):
         yield changed
 
 
-def integration_database(case: unittest.IsolatedAsyncioTestCase) -> tuple[Any, Any]:
-    """连接 check:integration 提供的一次性 PostgreSQL，返回引擎与会话工厂；拒绝其他库。"""
-    from sqlalchemy.engine import make_url  # noqa: PLC0415 - 仅数据库集成测试使用，单测导入本模块不加载。
-    from sqlalchemy.ext.asyncio import (  # noqa: PLC0415 - 同上。
-        async_sessionmaker,
-        create_async_engine,
-    )
-    from sqlmodel.ext.asyncio.session import AsyncSession  # noqa: PLC0415 - 同上。
-
-    url = make_url(os.environ[DATABASE_URL_ENV])
-    if not url.database or not url.database.startswith("test_integration_"):
-        raise RuntimeError("Refusing a database without the test_integration_ prefix")
-    engine = create_async_engine(url)
-    case.addAsyncCleanup(engine.dispose)
-    return engine, async_sessionmaker(
-        engine, class_=AsyncSession, expire_on_commit=False
-    )
+async def framework_database(
+    case: unittest.IsolatedAsyncioTestCase,
+) -> tuple[Database, dict[str, str]]:
+    """在临时 PostgreSQL 库中执行 SQL_FILES，返回数据库与指向它的配置。"""
+    values = await temporary_database(case, "postgresql")
+    config = Settings.from_mapping(values, providers=(DATABASE,)).profile(DATABASE)
+    database = DATABASE.create(config)
+    case.addAsyncCleanup(database.close)
+    async with database.session() as session:
+        connection = await session.connection()
+        raw = await connection.get_raw_connection()
+        for name in SQL_FILES:
+            # 不带参数时 psycopg 可一次执行整份文件中的多条语句。
+            await raw.driver_connection.execute((SQL_DIR / name).read_text("utf-8"))
+        await session.commit()
+    return database, values

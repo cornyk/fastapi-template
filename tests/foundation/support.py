@@ -1,24 +1,27 @@
 """foundation 测试的通用夹具：只依赖 foundation，不导入 src、入口或项目测试辅助。
 
 这些夹具扮演"一个最小宿主"：通用异常处理器、按框架自带 provider 解析的配置、
-隔离日志目录和一次性 Beanstalkd 容器。foundation 拆成独立包时可随测试整体迁出。
-所有地址与凭据均为虚构值，不用于真实连接。
+隔离日志目录，以及在 .env.test 所填服务上创建并清理的临时资源。foundation 拆成独立包时可随测试整体迁出。
+BASE_ENV 中的地址与凭据均为虚构值，不用于真实连接。
 """
 
 import asyncio
 import logging
-import os
+import re
 import secrets
 import tempfile
 import unittest
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from functools import cache
 from pathlib import Path
 from typing import Any
 
+from dotenv import dotenv_values
 from fastapi import APIRouter, FastAPI
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 
@@ -35,10 +38,11 @@ from foundation.http.application import create_http_app
 from foundation.http.errors import HttpExceptionHandler
 from foundation.http.responses.api_response import ApiResponse
 from foundation.http.responses.protocol import ErrorResolver
+from foundation.services.database.client import Database
 from foundation.services.database.provider import DATABASE
 from foundation.services.meilisearch.provider import MEILISEARCH
 from foundation.services.queue.provider import BEANSTALKD
-from foundation.services.redis.provider import REDIS
+from foundation.services.redis.provider import REDIS, RedisConfig
 
 BACKEND = Path(__file__).resolve().parents[2]
 # 框架自带的四个 provider；foundation 测试不依赖项目的启用清单。
@@ -65,12 +69,8 @@ BASE_ENV = {
     "MEILISEARCH_DEFAULT_STARTUP_CHECK": "off",
     "BEANSTALKD_DEFAULT_STARTUP_CHECK": "off",
 }
-# check_integration 创建的临时目录前缀；集成测试只接受其中的 Redis socket。
-INTEGRATION_SOCKET_PREFIX = "/tmp/backend-integration-"
-# check_integration 预先在本机构建的 Beanstalkd 镜像；项目宿主测试核对两处一致。
-BEANSTALKD_IMAGE = "beanstalkd:1.13-r1"
-# check:integration 要求本机已有的 MySQL 镜像（--pull never）；项目宿主测试核对两处一致。
-MYSQL_IMAGE = "mysql:8.4.13"
+# 集成测试使用的已有服务，格式同 .env；不提交，不存在时需要服务的用例跳过。
+SERVICES_FILE = BACKEND / ".env.test"
 # 测试处理器的最小状态映射：错误码到 HTTP 状态由宿主决定，这里只覆盖夹具用到的码。
 _STATUSES = {-1001: 422, -1002: 404, -1003: 409, -1004: 429, -1005: 503}
 
@@ -151,147 +151,167 @@ class FixtureHandler(HttpExceptionHandler):
         )
 
 
-def integration_redis_socket() -> str:
-    """返回 check_integration 启动的一次性 Redis socket，拒绝其他地址以免误连业务 Redis。"""
-    socket = os.environ.get("DB_INTEGRATION_REDIS_SOCKET", "")
-    if not socket.startswith(INTEGRATION_SOCKET_PREFIX):
-        raise RuntimeError("Redis must use the dedicated temporary test socket")
-    return socket
+@cache
+def service_values() -> dict[str, str]:
+    """读取 .env.test 中的原始配置；文件不存在时为空，绝不改用 .env。"""
+    if not SERVICES_FILE.exists():
+        return {}
+    values = dotenv_values(SERVICES_FILE, interpolate=False)
+    return {key: value or "" for key, value in values.items()}
 
 
-async def _docker(*arguments: str) -> str:
-    """执行一次 docker 命令并返回标准输出；失败时抛出，不吞掉环境错误。"""
-    process = await asyncio.create_subprocess_exec(
-        "docker",
-        *arguments,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+@cache
+def service_env(service: str) -> dict[str, str]:
+    """返回一个服务的连接字段（如 HOST、PORT）；未填写时为空。
+
+    service 为 postgresql、mysql 时取第一个使用该驱动的数据库连接，redis、
+    beanstalkd 取 DEFAULT 连接。
+    """
+    values = service_values()
+    if service in ("postgresql", "mysql"):
+        prefixes = [
+            key.removesuffix("DRIVER")
+            for key, value in values.items()
+            if re.fullmatch(r"DATABASE_[A-Z][A-Z0-9_]*_DRIVER", key)
+            and value.strip().lower() == service
+        ]
+    else:
+        prefixes = [f"{service.upper()}_DEFAULT_"]
+    for prefix in prefixes:
+        if values.get(prefix + "HOST"):
+            return {
+                key.removeprefix(prefix): value
+                for key, value in values.items()
+                if value and key.startswith(prefix)
+            }
+    return {}
+
+
+def requires(*services: str) -> Callable[[Any], Any]:
+    """用例所需服务未在 .env.test 中填写时跳过。"""
+    missing = [service for service in services if not service_env(service)]
+    return unittest.skipIf(
+        missing, f"Not configured in .env.test: {', '.join(missing)}"
     )
-    stdout, stderr = await process.communicate()
-    if process.returncode:
-        raise RuntimeError(
-            f"docker {arguments[0]} failed: {stderr.decode(errors='replace').strip()}"
+
+
+def connection_env(prefix: str, fields: dict[str, str]) -> dict[str, str]:
+    """把连接字段还原为 <PREFIX>_<字段> 配置；启动检查由用例自行触发，默认关闭。"""
+    return {f"{prefix}_{key}": value for key, value in fields.items()} | {
+        f"{prefix}_STARTUP_CHECK": "off"
+    }
+
+
+def random_name() -> str:
+    """临时数据库、Tube 与键前缀的名称，与服务中已有的数据区分。"""
+    return f"test_integration_{secrets.token_hex(6)}"
+
+
+async def temporary_database(
+    case: unittest.IsolatedAsyncioTestCase, service: str, *, name: str = "DEFAULT"
+) -> dict[str, str]:
+    """在已有服务上新建空数据库，返回指向它的 DATABASE_<name>_* 配置，用例结束后删除。
+
+    .env.test 中的 NAME 只用于登录，不读写其中的数据；账号需有建库权限。
+    """
+    fields = service_env(service)
+    server = Settings.from_mapping(
+        connection_env("DATABASE_DEFAULT", fields), providers=(DATABASE,)
+    ).profile(DATABASE)
+    driver = DATABASE.driver(server)
+    database = random_name()
+
+    async def execute(statement: str) -> None:
+        engine = create_async_engine(
+            driver.url(server),
+            isolation_level="AUTOCOMMIT",
+            connect_args=driver.connect_args(server),
         )
-    return stdout.decode()
+        try:
+            async with engine.connect() as connection:
+                await connection.execute(text(statement))
+        finally:
+            await engine.dispose()
+
+    # PostgreSQL 会拒绝删除仍有连接的库；失败的用例可能还留有连接。
+    force = " WITH (FORCE)" if service == "postgresql" else ""
+    await execute(f"CREATE DATABASE {database}")
+    case.addAsyncCleanup(execute, f"DROP DATABASE {database}{force}")
+    return connection_env(f"DATABASE_{name}", fields | {"NAME": database})
 
 
-async def start_disposable_beanstalkd(case: unittest.IsolatedAsyncioTestCase) -> int:
-    """为当前用例启动全新的一次性 Beanstalkd 容器，返回只绑定 127.0.0.1 的端口。
+async def open_database(
+    case: unittest.IsolatedAsyncioTestCase, service: str, *, pool_size: int
+) -> Database:
+    """以框架自己的驱动打开一个临时数据库，用例结束后关闭并删除。"""
+    values = await temporary_database(case, service)
+    values |= {"DATABASE_POOL_SIZE": str(pool_size), "DATABASE_MAX_OVERFLOW": "0"}
+    config = Settings.from_mapping(values, providers=(DATABASE,)).profile(DATABASE)
+    database = DATABASE.create(config)
+    case.addAsyncCleanup(database.close)
+    return database
 
-    每个用例独立实例；不挂卷、不开 binlog，用例结束后删除容器。就绪由调用方等待。
-    """
-    name = f"backend-integration-bs-{secrets.token_hex(4)}"
-    await _docker(
-        "run",
-        "--rm",
-        "--detach",
-        "--pull",
-        "never",
-        "--name",
-        name,
-        "--user",
-        "10001:10001",
-        "--entrypoint",
-        "beanstalkd",
-        "--publish",
-        "127.0.0.1::11300",
-        BEANSTALKD_IMAGE,
-        "-l",
-        "0.0.0.0",
-        "-p",
-        "11300",
+
+def temporary_tube(
+    case: unittest.IsolatedAsyncioTestCase, *, name: str = "DEFAULT"
+) -> dict[str, str]:
+    """返回使用随机 Tube 的 BEANSTALKD_<name>_* 配置，用例结束后清空该 Tube。"""
+    fields = service_env("beanstalkd") | {"TUBE": random_name()}
+    case.addAsyncCleanup(
+        _drain_tube, fields["HOST"], int(fields.get("PORT", "11300")), fields["TUBE"]
     )
-    case.addAsyncCleanup(_docker, "rm", "--force", name)
-    mapping = (await _docker("port", name, "11300/tcp")).splitlines()[0]
-    host, _, port = mapping.rpartition(":")
-    if host != "127.0.0.1":
-        raise RuntimeError("Disposable Beanstalkd must only listen on 127.0.0.1")
-    return int(port)
+    return connection_env(f"BEANSTALKD_{name}", fields)
 
 
-@dataclass(frozen=True)
-class DisposableMySql:
-    """一次性 MySQL 的连接信息；密码每次随机，只在本进程内使用。"""
-
-    port: int
-    database: str
-    username: str
-    password: str = field(repr=False)
-
-    def env(self, name: str = "DEFAULT") -> dict[str, str]:
-        """生成该实例的 DATABASE_<NAME>_* 配置，启动检查关闭。"""
-        prefix = f"DATABASE_{name}_"
-        return {
-            prefix + "DRIVER": "mysql",
-            prefix + "HOST": "127.0.0.1",
-            prefix + "PORT": str(self.port),
-            prefix + "USERNAME": self.username,
-            prefix + "PASSWORD": self.password,
-            prefix + "NAME": self.database,
-            prefix + "STARTUP_CHECK": "off",
-        }
+async def _drain_tube(host: str, port: int, tube: str) -> None:
+    """删除 Tube 中剩余的任务；失败的用例可能留下就绪、延迟或 buried 任务。"""
+    async with asyncio.timeout(10):
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(f"use {tube}\r\n".encode())
+            await reader.readline()
+            for state in ("ready", "delayed", "buried"):
+                while True:
+                    writer.write(f"peek-{state}\r\n".encode())
+                    reply = (await reader.readline()).split()
+                    if reply[:1] != [b"FOUND"]:
+                        break
+                    await reader.readexactly(int(reply[2]) + 2)
+                    writer.write(b"delete " + reply[1] + b"\r\n")
+                    await reader.readline()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
 
-async def start_disposable_mysql(
-    case: unittest.IsolatedAsyncioTestCase,
-) -> DisposableMySql:
-    """为当前用例启动一次性 MySQL 容器并等到可登录，用例结束后删除。
+def temporary_keys(case: unittest.IsolatedAsyncioTestCase) -> tuple[RedisConfig, str]:
+    """返回已有 Redis 的连接配置与随机键前缀，用例结束后只删除该前缀的键。"""
+    config = Settings.from_mapping(
+        connection_env("REDIS_DEFAULT", service_env("redis")), providers=(REDIS,)
+    ).profile(REDIS)
+    prefix = random_name() + ":"
 
-    只发布到 127.0.0.1 的随机端口，数据在 tmpfs；初始化较慢，最多等待 120 秒。
-    """
-    name = f"backend-integration-my-{secrets.token_hex(4)}"
-    server = DisposableMySql(
-        port=0,
-        database="test_integration_mysql",
-        username="app",
-        password=secrets.token_urlsafe(18),
+    async def delete() -> None:
+        client = REDIS.create(config)
+        try:
+            async for key in client.scan_iter(match=prefix + "*"):
+                await client.delete(key)
+        finally:
+            await client.close()
+
+    case.addAsyncCleanup(delete)
+    return config, prefix
+
+
+def write_env(path: Path, values: dict[str, str]) -> None:
+    """写出 dotenv 文件；值加引号，密码中的 #、空格和引号可原样读回。"""
+    path.write_text(
+        "".join(
+            "{}='{}'\n".format(key, value.replace("\\", "\\\\").replace("'", "\\'"))
+            for key, value in values.items()
+        ),
+        encoding="utf-8",
     )
-    await _docker(
-        "run",
-        "--rm",
-        "--detach",
-        "--pull",
-        "never",
-        "--name",
-        name,
-        "--tmpfs",
-        "/var/lib/mysql",
-        "--env",
-        "MYSQL_RANDOM_ROOT_PASSWORD=yes",
-        "--env",
-        f"MYSQL_DATABASE={server.database}",
-        "--env",
-        f"MYSQL_USER={server.username}",
-        "--env",
-        f"MYSQL_PASSWORD={server.password}",
-        "--publish",
-        "127.0.0.1::3306",
-        MYSQL_IMAGE,
-    )
-    case.addAsyncCleanup(_docker, "rm", "--force", name)
-    mapping = (await _docker("port", name, "3306/tcp")).splitlines()[0]
-    host, _, port = mapping.rpartition(":")
-    if host != "127.0.0.1":
-        raise RuntimeError("Disposable MySQL must only listen on 127.0.0.1")
-    server = replace(server, port=int(port))
-    import aiomysql  # noqa: PLC0415 - 仅在实际启动 MySQL 的集成用例中加载驱动。
-
-    async with asyncio.timeout(120):
-        while True:
-            try:
-                connection = await aiomysql.connect(
-                    host="127.0.0.1",
-                    port=server.port,
-                    user=server.username,
-                    password=server.password,
-                    db=server.database,
-                    connect_timeout=2,
-                )
-            except Exception:  # noqa: BLE001 - 初始化期间服务会多次拒绝连接。
-                await asyncio.sleep(1)
-                continue
-            connection.close()
-            return server
 
 
 # isolated_logging 生效期间的临时日志目录栈。

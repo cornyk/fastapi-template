@@ -1,6 +1,6 @@
 """make:model 按连接驱动读取表结构：SQLite 真实文件端到端、驱动配置与时间字段约束。
 
-MySQL 的端到端生成在 RUN_MYSQL_INTEGRATION 集成测试中验证。
+MySQL 的端到端生成在 tests/integration/test_make_model_mysql.py 中验证。
 """
 
 import sqlite3

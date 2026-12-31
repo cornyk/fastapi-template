@@ -1,6 +1,5 @@
-"""专用 PostgreSQL 中验证 framework.sql 的 command_runs 与 foundation 共享运行记录存储。"""
+"""临时 PostgreSQL 库中验证 framework.sql 的 command_runs 与 foundation 共享运行记录存储。"""
 
-import os
 import unittest
 
 from sqlalchemy.exc import IntegrityError
@@ -17,7 +16,8 @@ from foundation.entry.cli.recording import (
 )
 from foundation.patterns.command_run_sql import SqlCommandRunStore
 from src.models.command_run_model import CommandRunModel
-from tests.support import integration_database
+from tests.foundation.support import requires
+from tests.support import framework_database
 
 COMMAND_RUN_RUNNING = RUN_STATUS_CODES[RunStatus.RUNNING]
 COMMAND_RUN_SUCCEEDED = RUN_STATUS_CODES[RunStatus.SUCCEEDED]
@@ -50,67 +50,60 @@ def end(request_id, status=RunStatus.SUCCEEDED, exit_code=0):
     )
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_DB_INTEGRATION") == "1",
-    "Dedicated command run PostgreSQL environment not enabled",
-)
+@requires("postgresql")
 class CommandRunStoreTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        """只接受专用临时库；framework.sql 由统一集成入口在临时库执行。"""
-        self.engine, self.sessions = integration_database(self)
-        async with self.engine.begin() as connection:
-            await connection.execute(text("TRUNCATE command_runs RESTART IDENTITY"))
+        self.database, _ = await framework_database(self)
 
-    def service(self):
-        db = self.sessions()
-        self.addAsyncCleanup(db.close)
+    async def service(self):
+        db = await self.enterAsyncContext(self.database.session())
         return SqlCommandRunStore(db, CommandRunModel)
 
     async def list_recent(
         self, *, command=None, trigger_source=None, status=None, limit=20
     ):
-        return await self.service().list_recent(
+        return await (await self.service()).list_recent(
             command=command, trigger_source=trigger_source, status=status, limit=limit
         )
 
     async def test_start_and_finish_only_close_a_running_record_once(self):
-        await self.service().start(start("rid-1"))
-        record = await self.service().get("rid-1")
+        await (await self.service()).start(start("rid-1"))
+        record = await (await self.service()).get("rid-1")
         self.assertEqual(record.status, COMMAND_RUN_RUNNING)
         self.assertEqual(record.trigger_source, COMMAND_TRIGGER_SCHEDULE)
         self.assertEqual((record.started_at, record.finished_at), (100, 0))
-        self.assertTrue(await self.service().finish(end("rid-1")))
+        self.assertTrue(await (await self.service()).finish(end("rid-1")))
         # 调度器随后补写的超时结果不能覆盖命令自己写入的结果。
         self.assertFalse(
-            await self.service().finish(end("rid-1", RunStatus.TIMED_OUT, -15))
+            await (await self.service()).finish(end("rid-1", RunStatus.TIMED_OUT, -15))
         )
-        record = await self.service().get("rid-1")
+        record = await (await self.service()).get("rid-1")
         self.assertEqual(record.status, COMMAND_RUN_SUCCEEDED)
         self.assertEqual((record.finished_at, record.elapsed_ms), (200, 1500))
-        self.assertFalse(await self.service().finish(end("absent")))
+        self.assertFalse(await (await self.service()).finish(end("absent")))
 
     async def test_scheduler_closes_a_record_the_command_left_running(self):
-        await self.service().start(start("rid-2"))
+        await (await self.service()).start(start("rid-2"))
         self.assertTrue(
-            await self.service().finish(end("rid-2", RunStatus.TIMED_OUT, -15))
+            await (await self.service()).finish(end("rid-2", RunStatus.TIMED_OUT, -15))
         )
-        record = await self.service().get("rid-2")
+        record = await (await self.service()).get("rid-2")
         self.assertEqual(
             (record.status, record.exit_code), (COMMAND_RUN_TIMED_OUT, -15)
         )
 
     async def test_request_id_is_unique(self):
-        await self.service().start(start("rid-3"))
+        await (await self.service()).start(start("rid-3"))
         with self.assertRaises(IntegrityError):
-            await self.service().start(start("rid-3"))
+            await (await self.service()).start(start("rid-3"))
 
     async def test_listing_filters_orders_and_limits(self):
-        await self.service().start(start("a", started_at=100))
-        await self.service().start(
+        await (await self.service()).start(start("a", started_at=100))
+        await (await self.service()).start(
             start("b", started_at=300, trigger=TriggerSource.MANUAL)
         )
-        await self.service().start(start("c", "demo:clean", started_at=200))
-        await self.service().finish(end("c", RunStatus.FAILED, 1))
+        await (await self.service()).start(start("c", "demo:clean", started_at=200))
+        await (await self.service()).finish(end("c", RunStatus.FAILED, 1))
         recent = await self.list_recent(limit=2)
         self.assertEqual([r.request_id for r in recent], ["b", "c"])
         manual = await self.list_recent(trigger_source=COMMAND_TRIGGER_MANUAL)
@@ -123,15 +116,15 @@ class CommandRunStoreTests(unittest.IsolatedAsyncioTestCase):
             await self.list_recent(limit=1001)
 
     async def test_latest_scheduled_is_per_command_and_arguments(self):
-        await self.service().start(start("old", started_at=100))
-        await self.service().start(start("new", started_at=300))
-        await self.service().start(start("clean", "demo:clean", started_at=200))
+        await (await self.service()).start(start("old", started_at=100))
+        await (await self.service()).start(start("new", started_at=300))
+        await (await self.service()).start(start("clean", "demo:clean", started_at=200))
         # A later manual run does not count as the schedule's run.
-        await self.service().start(
+        await (await self.service()).start(
             start("manual", started_at=400, trigger=TriggerSource.MANUAL)
         )
         args = "--batch-size 100"
-        latest = await self.service().latest_scheduled(
+        latest = await (await self.service()).latest_scheduled(
             [
                 ("demo:sync", args),
                 ("demo:clean", args),
@@ -143,20 +136,14 @@ class CommandRunStoreTests(unittest.IsolatedAsyncioTestCase):
             {key: run.request_id for key, run in latest.items()},
             {("demo:sync", args): "new", ("demo:clean", args): "clean"},
         )
-        self.assertEqual(await self.service().latest_scheduled([]), {})
+        self.assertEqual(await (await self.service()).latest_scheduled([]), {})
 
     async def test_table_check_accepts_framework_sql_and_reports_missing(self):
-        await self.service().check_table()
-        async with self.engine.begin() as connection:
-            await connection.execute(
+        await (await self.service()).check_table()
+        async with self.database.session() as session, session.begin():
+            await session.exec(
                 text("ALTER TABLE command_runs RENAME COLUMN host TO host_name")
             )
-        try:
-            with self.assertRaises(ConfigurationError) as raised:
-                await self.service().check_table()
-            self.assertIn("lacks columns: host", str(raised.exception))
-        finally:
-            async with self.engine.begin() as connection:
-                await connection.execute(
-                    text("ALTER TABLE command_runs RENAME COLUMN host_name TO host")
-                )
+        with self.assertRaises(ConfigurationError) as raised:
+            await (await self.service()).check_table()
+        self.assertIn("lacks columns: host", str(raised.exception))

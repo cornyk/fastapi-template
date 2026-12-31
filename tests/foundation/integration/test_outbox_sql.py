@@ -1,23 +1,17 @@
 """Opt-in SQL outbox claiming on PostgreSQL and MySQL: SKIP LOCKED in practice.
 
 Rows locked by another transaction are skipped, and concurrent relays never
-receive the same row. The host-style table is created and dropped by the test.
+receive the same row. The host-style table lives in a temporary database.
 """
 
 import asyncio
-import os
 import unittest
 
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import create_async_engine
 
-from foundation.core.config.settings import Settings
 from foundation.patterns.outbox_sql import SqlOutboxStore
 from foundation.services.database.client import Database
-from foundation.services.database.drivers import PostgresDriver
-from foundation.services.database.provider import DATABASE, DatabaseConfig
-from tests.foundation.support import start_disposable_mysql
+from tests.foundation.support import open_database, requires
 from tests.foundation.unit.patterns.test_outbox_sql import HostOutboxModel
 
 POSTGRES_DDL = """
@@ -91,47 +85,18 @@ class ClaimContract:
         self.assertEqual(len(ids) + len(remaining), 20)
 
 
-@unittest.skipUnless(
-    os.environ.get("RUN_DB_INTEGRATION") == "1",
-    "Dedicated PostgreSQL environment not enabled",
-)
+@requires("postgresql")
 class PostgresOutboxClaimTests(ClaimContract, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        url = make_url(os.environ["DB_INTEGRATION_DATABASE_URL"])
-        if not url.database or not url.database.startswith("test_integration_"):
-            raise RuntimeError(
-                "Refusing a database without the test_integration_ prefix"
-            )
-        engine = create_async_engine(url, pool_size=6, max_overflow=0)
-        self.database = Database(
-            DatabaseConfig(name="default", driver="postgresql"),
-            PostgresDriver(),
-            engine=engine,
-        )
-        self.addAsyncCleanup(self.database.close)
+        self.database = await open_database(self, "postgresql", pool_size=6)
         async with self.database.session() as session, session.begin():
-            await session.exec(text("DROP TABLE IF EXISTS host_outbox"))
             await session.exec(text(POSTGRES_DDL))
 
-        async def drop():
-            async with self.database.session() as session, session.begin():
-                await session.exec(text("DROP TABLE IF EXISTS host_outbox"))
 
-        self.addAsyncCleanup(drop)
-
-
-@unittest.skipUnless(
-    os.environ.get("RUN_MYSQL_INTEGRATION") == "1",
-    "Set RUN_MYSQL_INTEGRATION=1 to launch disposable MySQL",
-)
+@requires("mysql")
 class MySqlOutboxClaimTests(ClaimContract, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        server = await start_disposable_mysql(self)
-        config = Settings.from_mapping(
-            server.env() | {"DATABASE_POOL_SIZE": "6"}, providers=(DATABASE,)
-        )
-        self.database = DATABASE.create(config.profile(DATABASE))
-        self.addAsyncCleanup(self.database.close)
+        self.database = await open_database(self, "mysql", pool_size=6)
         async with self.database.session() as session, session.begin():
             await session.exec(text(MYSQL_DDL))
 

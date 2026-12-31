@@ -57,7 +57,7 @@ Run `docs/sql/framework.sql` once in your database (the application never create
 
 This example uses a `notes` table. Tables need an `id` primary key and three BIGINT columns: `created_at`, `updated_at` and `deleted_at`.
 
-1. Write the table's SQL in `docs/sql/`, run it yourself, and add the file name to `SQL_FILES` in `src/bootstrap/commands.py`.
+1. Write the table's SQL in `docs/sql/`, run it yourself, and add the file name to `SQL_FILES` in `tests/support.py`, which integration tests run in an empty database.
 2. Generate the data layer: `./cli.sh make:model NoteModel`, then `./cli.sh make:dao NoteDAO`.
 3. Generate the service: `./cli.sh make:service NoteService --dao NoteDAO`.
 4. Write `src/schemas/note_schema.py` and `src/controllers/note_controller.py`, and set the controller's `prefix`, such as `/api/note`. Controllers are discovered automatically.
@@ -76,10 +76,14 @@ The template has no built-in login. Endpoints are protected by default: a contro
 
 ```bash
 ./cli.sh check:quality --scope all         # format, lint, types, unit tests, API contract
-./cli.sh check:integration --scope all     # integration tests in disposable containers; needs Docker
+./cli.sh check:integration --scope all     # integration tests against the services in .env.test
 ```
 
-`--scope` accepts `app` (default, project code), `foundation` or `all`. Integration tests need two local images: `mysql:8.4.13` and `beanstalkd:1.13-r1`. Beanstalkd has no official image, so provide your own under that tag; it only needs the `beanstalkd` executable on `PATH`.
+`--scope` accepts `app` (default, project code), `foundation` or `all`. Integration tests run directly on your machine and do not start any service. Put the services to test in `.env.test`, in the same format as `.env`; fill in only the ones you have. Tests that need a missing service are skipped, and `.env` is never used instead.
+
+- Databases: give one connection with `DRIVER=postgresql`, one with `DRIVER=mysql`, or both. The account must be able to create databases.
+- Redis and Beanstalkd: fill in the `DEFAULT` connection.
+- Tests work in temporary databases, tubes and Redis keys named `test_integration_<random>` and remove them afterwards. An interrupted run may leave some behind. Do not point `.env.test` at production.
 
 ## Using it for a new project
 

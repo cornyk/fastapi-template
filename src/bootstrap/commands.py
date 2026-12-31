@@ -38,30 +38,6 @@ INTEGRATION_TEST_SCOPES = {
     "all": ("tests/integration", "tests/foundation/integration"),
 }
 
-SQL_DIR = BACKEND_DIR / "docs" / "sql"
-# 按版本依赖顺序执行，不依赖文件名排序；新增业务版本文件时放在 framework.sql 之前。
-# framework.sql 是框架表的最新完整结构，与业务版本无依赖，最后执行。
-SQL_FILES = ("framework.sql",)
-# 一次性 PostgreSQL 镜像，固定版本；升级时与开发、生产使用的主版本保持一致并重跑集成测试。
-POSTGRES_IMAGE = "postgres:18.7-trixie"
-# 临时 Redis 容器镜像，固定版本；升级规则同上。
-REDIS_IMAGE = "redis:8.8.4-trixie"
-# 一次性 Beanstalkd 容器镜像：Beanstalkd 无官方镜像，须自备同标签的本机镜像；
-# 测试以 --pull never 启动，绝不从镜像仓库拉取同名镜像。
-BEANSTALKD_IMAGE = "beanstalkd:1.13-r1"
-# 一次性 MySQL 容器镜像（MySQL 驱动与 make:model 的集成测试），固定版本；
-# 同样以 --pull never 启动，需预先 docker pull 该版本。
-MYSQL_IMAGE = "mysql:8.4.13"
-# 运行前必须已在本机存在的测试镜像，按顺序检查。
-LOCAL_IMAGES = (BEANSTALKD_IMAGE, MYSQL_IMAGE)
-# 集成测试进程开启的测试组开关。
-INTEGRATION_FLAGS = {
-    "RUN_DB_INTEGRATION": "1",
-    "RUN_QUEUE_INTEGRATION": "1",
-    "RUN_MYSQL_INTEGRATION": "1",
-    "RUN_REDIS_LOGGING_INTEGRATION": "1",
-}
-
 
 def create_offline_app() -> "FastAPI":
     """用虚构配置装配实际应用，只注册路由，不启动生命周期或客户端。"""
@@ -138,11 +114,6 @@ BUILTIN_COMMANDS: tuple[Command, ...] = (
         root=BACKEND_DIR,
         test_scopes=INTEGRATION_TEST_SCOPES,
         default_scope="app",
-        sql_files=tuple(SQL_DIR / name for name in SQL_FILES),
-        postgres_image=POSTGRES_IMAGE,
-        redis_image=REDIS_IMAGE,
-        local_images=LOCAL_IMAGES,
-        environment=INTEGRATION_FLAGS,
     ),
     clean_command(root=BACKEND_DIR, source_dirs=("foundation", "src", "tests")),
     export_openapi_command(contracts=project_contracts, validate=check_fixed_paths),
